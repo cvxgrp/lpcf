@@ -13,7 +13,7 @@ from jax_sysid.models import StaticModel
 import jax
 import jax.numpy as jnp
 from lpcf.config import ACTIVATIONS, MAKE_POSITIVE
-from lpcf.utils import Ind, WeightInd, _extract_activations, _extract_monotonicity, _append_section, \
+from lpcf.utils import Ind, WeightInd, SparsityPattern, _extract_activations, _extract_monotonicity, _append_section, \
     _rand, _unsqueeze, _map_matmul, _compute_r2, _compute_acc
 
 jax.config.update('jax_platform_name', 'cpu')
@@ -48,11 +48,16 @@ class PCF:
         Takes effect only if quadratic=True.
     classification : bool
         Flag that indicates whether PCF is used for classification.
+    x_sparsity : tuple of array-like
+        Row and column indices (rows, cols) of the entries of a matrix variable that may be nonzero.
+        The PCF depends on these entries only. If None, the variable is a dense vector.
+    theta_sparsity : tuple of array-like
+        Same as x_sparsity, for a matrix parameter.
     """
 
     def __init__(self, widths=None, widths_psi=None, activation='relu', activation_psi=None,
                  nonneg=False, increasing=False, decreasing=False, quadratic=False, quadratic_r=None,
-                 classification=False) -> None:
+                 classification=False, x_sparsity=None, theta_sparsity=None) -> None:
         
         # architecture
         self.widths, self.widths_psi = widths, widths_psi
@@ -66,6 +71,8 @@ class PCF:
         self.quadratic_r = quadratic_r
         self.classification = classification
         self.force_argmin = False
+        self.x_pattern = SparsityPattern(x_sparsity)
+        self.theta_pattern = SparsityPattern(theta_sparsity)
         
         # populated when fitting
         self.w, self.w_psi = None, None
@@ -246,9 +253,11 @@ class PCF:
         Y : array
             Function outputs of shape (N, d).
         X : array
-            Variables of shape (N, n).
+            Variables of shape (N, n). If x_sparsity=(rows, cols) is specified, either
+            of shape (N, a, b), or a list of N scipy.sparse matrices of shape (a, b), or
+            the nonzeros only, of shape (N, nnz), ordered as in (rows, cols).
         Theta : array
-            Parameters shape (N, p).
+            Parameters shape (N, p). If theta_sparsity is specified, same formats as for X.
         rho_th : float
             Regularization parameter in r(w) = rho_th ||w||_2^2 + tau_th ||w||_1.
         tau_th : float
@@ -278,8 +287,8 @@ class PCF:
         """
         
         Y = _unsqueeze(Y)
-        X = _unsqueeze(X)
-        Theta = _unsqueeze(Theta)
+        X = _unsqueeze(self.x_pattern.gather(X, set_shape=True))
+        Theta = _unsqueeze(self.theta_pattern.gather(Theta, set_shape=True))
             
         # warm-start if possible
         if warm_start and self.cache is None:
@@ -307,6 +316,7 @@ class PCF:
         self.L = len(self.w[1:])
 
         # construct sections in flat psi output for slicing and reshaping the main network W's, V's, and omega's
+        self.section_W, self.section_V, self.section_omega, self.section_quadratic = [], [], [], []
         offset = 0
         for l in range(2, self.L + 1):  # W_psi1 does not exist
             offset = _append_section(self.section_W, offset, shape=(self.w[l], self.w[l - 1]))
@@ -393,8 +403,11 @@ class PCF:
         ---------
         x : cp.Variable
             The CVXPY variable that will enter the PCF as x in f(x, theta).
+            If x_sparsity is specified, a matrix variable of shape (a, b) with exactly the
+            same sparsity pattern. If not, x must not be sparse.
         theta : cp.Parameter
             The CVXPY parameter that will enter the PCF as theta in f(x, theta).
+            If theta_sparsity is specified, same requirements as for x.
         
         Returns
         -------
@@ -402,9 +415,13 @@ class PCF:
             A CVXPY expression equivalent to f(x, theta).
         """
         
+        # keep only nonzero entries if sparsity patterns are specified
+        x = self.x_pattern.gather_cvxpy(x)
+        theta_value = self.theta_pattern.cvxpy_value_getter(theta)
+        
         # expression for psi network
         psi_flat = self._generate_psi_flat_numpy_wrapper()
-        WVomega_flat = cp.CallbackParam(lambda: psi_flat(theta.value), (self.m,))
+        WVomega_flat = cp.CallbackParam(lambda: psi_flat(theta_value()), (self.m,))
         W, V, omega = [], [], []
         for s in self.section_W:
             W.append(MAKE_POSITIVE.cvxpy(WVomega_flat[s.start:s.end].reshape(s.shape, order='C')))  # enforce W weights to be nonnegative
@@ -450,7 +467,13 @@ class PCF:
             theta = theta.reshape(-1, self.p)
             xtheta = jnp.hstack((x, theta))
             return self.model.output_fcn(xtheta, self.model.params)
-        return fcn_jax
+        
+        if self.x_pattern.idx is None and self.theta_pattern.idx is None:
+            return fcn_jax
+        
+        def fcn_jax_sparse(x, theta):
+            return fcn_jax(self.x_pattern.gather(x), self.theta_pattern.gather(theta))
+        return fcn_jax_sparse
 
 
     def predict(self, X, Theta) -> jnp.array:
@@ -459,9 +482,9 @@ class PCF:
         Arguments
         ---------
         X : array
-            Variables of shape (N, n).
+            Variables of shape (N, n), or any of the sparse formats accepted by fit.
         Theta : array
-            Parameters shape (N, p).
+            Parameters shape (N, p), or any of the sparse formats accepted by fit.
         
         Returns
         -------
@@ -469,6 +492,8 @@ class PCF:
             PCF outputs of shape (N, d).
         """
         
+        X = self.x_pattern.gather(X)
+        Theta = self.theta_pattern.gather(Theta)
         XTheta = jnp.hstack((X.reshape(-1, self.n), Theta.reshape(-1, self.p)))
         return self.model.predict(XTheta).reshape(-1, self.d)
 
@@ -480,6 +505,8 @@ class PCF:
         ---------
         fun : Callable
             The function g such that the subgradient at g(theta) should be zero. 
+            If theta_sparsity is specified, g receives theta as a dense matrix of shape (p, q).
+            If x_sparsity is specified, g returns x as a dense matrix of shape (a, b).
         penalty : float
             Scale of regularization term in objective.
         """
@@ -491,7 +518,8 @@ class PCF:
             def g(theta):
                 return jnp.zeros(self.n)
         else:
-            g = fun
+            def g(theta):
+                return self.x_pattern.gather_single(fun(self.theta_pattern.scatter(theta)))
         
         @jax.jit
         def pcf_model(x, theta, params):
