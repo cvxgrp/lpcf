@@ -29,7 +29,7 @@ LPCF has the following dependencies:
 
 - Python >= 3.10, <3.13
 - jax-sysid >= 1.0.6
-- CVXPY >= 1.6.0
+- CVXPY >= 1.6.4
 - NumPy >= 1.21.6
 
 ## Example
@@ -79,10 +79,43 @@ customizations to the neural network architecture:
 | `quadratic`      | Include a convex quadratic term in the PCF                             | Bool       | `False`         |
 | `quadratic_r`    | Include a quadratic term with low-rank + diagonal structure            | Bool       | `False`         |
 | `classification` | Use the PCF to solve a classification problem                          | Bool       | `False`         |
+| `x_sparsity`     | indices `(rows, cols)` of the nonzeros of a sparse matrix variable     | tuple      | `None`          |
+| `theta_sparsity` | indices `(rows, cols)` of the nonzeros of a sparse matrix parameter    | tuple      | `None`          |
 
 Note that `d` is the number of components of the function, `n` the number of variables, `p` the
 number of parameters, and `m` the number of outputs of the parameter network, i.e., the number of weights 
 of the main network.
+
+### Sparse variables and parameters
+If the variable or the parameter is a matrix with a known, fixed sparsity pattern, specify the row and
+column indices of its nonzeros. The networks then only operate on the nonzeros, so `n` and `p` are
+the numbers of nonzeros, instead of the numbers of matrix entries.
+
+```python3
+# tridiagonal variable of shape (a, a), diagonal parameter of shape (q, q)
+i = np.arange(a)
+x_sparsity = (np.r_[i, i[1:], i[:-1]], np.r_[i, i[:-1], i[1:]])
+theta_sparsity = (np.arange(q), np.arange(q))
+
+pcf = PCF(x_sparsity=x_sparsity, theta_sparsity=theta_sparsity)
+pcf.fit(Y, X, Theta)
+
+x = cp.Variable((a, a), sparsity=x_sparsity)
+theta = cp.Parameter((q, q), sparsity=theta_sparsity)
+pcf_cvxpy = pcf.tocvxpy(x=x, theta=theta)
+```
+
+The data `X` (and likewise `Theta`) may be passed as
+
+- an array of shape `(N, a, b)`,
+- a list of `N` `scipy.sparse` matrices of shape `(a, b)`, or
+- an array of shape `(N, nnz)` that contains the nonzeros only, i.e., `X[:, rows, cols]`.
+
+Two-dimensional arrays are always interpreted as nonzeros, so a single matrix must be passed
+with shape `(1, a, b)`.
+
+The CVXPY objects must have exactly the same sparsity patterns as the PCF, otherwise `.tocvxpy()`
+throws an error. The order of the indices does not matter.
 
 ### Learning configuration
 When fitting the `PCF` to data with its `.fit()` method, we provide

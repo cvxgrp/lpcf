@@ -6,9 +6,10 @@ M. Schaller, A. Bemporad, March 23, 2025
 
 import pytest
 import numpy as np
+import scipy.sparse as sp
 import jax.numpy as jnp
 from lpcf.config import ACTIVATIONS
-from lpcf.utils import _rand, _unsqueeze, _map_matmul, _append_section, \
+from lpcf.utils import SparsityPattern, _rand, _unsqueeze, _map_matmul, _append_section, \
     _compute_r2, _compute_acc, _extract_activations, _extract_monotonicity
 
 
@@ -145,3 +146,44 @@ def test_extract_monotonicity():
     decreasing = False
     mono = _extract_monotonicity(increasing, decreasing)
     assert mono is None
+
+def test_sparsity_pattern():
+    """Test conversion between full matrices and nonzeros"""
+    rows, cols = [2, 0, 1, 3], [0, 1, 1, 0]  # deliberately not in row-major order
+    np.random.seed(0)
+    X = np.zeros((5, 4, 3))
+    X[:, rows, cols] = np.random.randn(5, 4)
+    X[0, 0, 1] = 0.0  # zero inside of pattern
+    expected = X[:, [0, 1, 2, 3], [1, 1, 0, 0]]
+    
+    # all data formats are equivalent
+    pattern = SparsityPattern((rows, cols))
+    assert np.array_equal(pattern.gather(X, set_shape=True), expected)
+    assert pattern.shape == (4, 3)
+    assert np.array_equal(pattern.gather([sp.csr_array(x) for x in X]), expected)
+    assert np.array_equal(pattern.gather([sp.coo_matrix(x) for x in X]), expected)
+    assert np.array_equal(pattern.gather(X[:, rows, cols]), expected)
+    assert np.array_equal(pattern.scatter(jnp.array(expected[1])), X[1])
+    assert np.array_equal(pattern.gather_single(jnp.array(X[1])), expected[1])
+    
+    # no pattern means no change
+    assert SparsityPattern().gather(X) is X
+    
+def test_sparsity_pattern_errors():
+    """Test that invalid patterns and data are rejected"""
+    for sparsity in [([0, 1],), ([0, 1], [0]), ([], []), ([0, -1], [0, 1]), ([0.5], [0]), ([0, 0], [1, 1])]:
+        with pytest.raises(ValueError):
+            SparsityPattern(sparsity)
+    
+    pattern = SparsityPattern(([0, 1], [0, 1]))
+    with pytest.raises(ValueError):  # shape unknown
+        pattern.scatter(jnp.ones(2))
+    X = np.stack([np.eye(2)] * 3)
+    pattern.gather(X, set_shape=True)
+    for bad in [np.ones((3, 2, 2)), [sp.csr_array(np.ones((2, 2)))], np.zeros((3, 3, 3)), np.ones((3, 4)), sp.eye(2)]:
+        with pytest.raises(ValueError):
+            pattern.gather(bad)
+    with pytest.raises(ValueError):  # pattern does not fit into matrix
+        pattern.gather(np.zeros((3, 1, 2)), set_shape=True)
+    with pytest.warns(UserWarning):  # single matrix, or two samples of nonzeros
+        pattern.gather(np.eye(2))
